@@ -3424,7 +3424,7 @@ def _walk_to_agency_picker(driver, report) -> None:
             raise RuntimeError(f"could not find {what}")
         target.click()
 
-    press(lambda: _words(driver, *UMA_MENU_WORDS), "the menu")
+    press(lambda: _find_uma_menu(driver), "the menu")
     time.sleep(BACK_SETTLE)
     press(lambda: _by_id(driver, UMA_AGENCIES_ID), "Agencias")
     time.sleep(BACK_SETTLE)
@@ -3446,6 +3446,61 @@ def _walk_to_agency_picker(driver, report) -> None:
                                         _live_tree(driver)) == "agency",
             timeout=30.0):
         raise RuntimeError("the provider picker did not open")
+
+
+# THE MENU IS ONLY ON THE SCHEDULE, AND THE APP IS NOT ALWAYS THERE.
+#
+# Failed live, 30 November, on the Nieves row: "could not find the menu",
+# five seconds after the press. HHAeXchange+ was brought forward from Mobile
+# Caregiver+ and the walk looked for Menú ONCE, at once. Two things were
+# wrong with that:
+#
+#   - the app had just been activated and was still drawing; one look at a
+#     Compose page mid-resume is a look at nothing;
+#   - the app resumes wherever it was left, and the bottom bar that carries
+#     Menú is on the schedule only. A visit's detail page, the clock-in map
+#     and the clock-out steps have a back arrow instead.
+#
+# `_app_home` cannot do this part: every page of this app is HomeActivity,
+# so the feed calls all of them "home" and it would press nothing.
+#
+# So: wait for the menu, and if it does not come, press Back ONE page and
+# wait again, a bounded number of times. Never out of the app — if a Back
+# lands somewhere else, the app is brought back and no further Back is
+# pressed.
+UMA_MENU_WAIT = 6.0
+UMA_MENU_BACKS = 3
+UMA_PACKAGE = "com.hhaexchange.uma"
+
+
+def _find_uma_menu(driver):
+    """HHAeXchange+'s bottom-bar Menú, walking back to the schedule if it is
+    not on this page. None if it cannot be found."""
+    from apt_log import device as device_mod
+    from apt_log import feed as feed_mod
+
+    found: list = [None]
+
+    def look() -> bool:
+        found[0] = _words(driver, *UMA_MENU_WORDS)
+        return found[0] is not None
+
+    for backs in range(UMA_MENU_BACKS + 1):
+        if wait_for(look, timeout=UMA_MENU_WAIT):
+            return found[0]
+        if backs == UMA_MENU_BACKS:
+            break
+        front = (feed_mod.current_focus() or "").split("/")[0]
+        if front != UMA_PACKAGE:
+            # Already outside (a Back too many, or the sign-in tab). Bring
+            # the app back and look once more, but press nothing else.
+            driver.activate_app(UMA_PACKAGE)
+            wait_for(lambda: _front_package() == UMA_PACKAGE, timeout=10.0)
+            return found[0] if look() else None
+        log.info("agency walk: no menu on this page; one page back")
+        device_mod.send_ui_action("back")
+        time.sleep(BACK_SETTLE)
+    return None
 
 
 def _by_id(driver, resource_id: str):

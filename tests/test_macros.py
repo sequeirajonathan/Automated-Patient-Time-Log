@@ -7277,3 +7277,77 @@ class TestTheCloseIsWhatSeparatesANoticeFromAWall:
             {"app": "com.inmyteam.inmyteam",
              "elements": [{"rid": "app_update_dialog", "txt": ""}],
              "statics": []}) is False
+
+
+class TestUmaMenuIsFoundFromAnyPage:
+    """"could not find the menu", 30 November, on the Nieves row.
+
+    HHAeXchange+ was brought forward from another app and resumed on a page
+    without the bottom bar. The walk looked once, at once, and gave up. It
+    now waits for the menu, and steps back one page at a time to the
+    schedule that carries it — never out of the app.
+    """
+
+    def _run(self, menu_after_backs: int, focus="com.hhaexchange.uma/x",
+             appears_after: float = 0.0):
+        from apt_log import device as device_mod
+        from apt_log import feed as feed_mod
+
+        backs = []
+        menu = MagicMock(name="Menú")
+        start = {"t": None}
+
+        def words(_driver, *_w):
+            now = time.monotonic()
+            if start["t"] is None:
+                start["t"] = now
+            if len(backs) >= menu_after_backs and \
+                    now - start["t"] >= appears_after:
+                return menu
+            return None
+
+        driver = MagicMock()
+        with patch("apt_log.macros._words", side_effect=words), \
+             patch("apt_log.macros._front_package",
+                   return_value="com.hhaexchange.uma"), \
+             patch.object(feed_mod, "current_focus", return_value=focus), \
+             patch.object(device_mod, "send_ui_action",
+                          side_effect=lambda a: backs.append(a)), \
+             patch("apt_log.macros.time.sleep"), fast_clock():
+            found = macros._find_uma_menu(driver)
+        return found, backs, driver, menu
+
+    def test_already_on_the_schedule_presses_nothing(self):
+        found, backs, _d, menu = self._run(0)
+        assert found is menu and backs == []
+
+    def test_a_page_still_drawing_is_waited_for_not_backed_out_of(self):
+        """The live failure was five seconds from press to error: the app
+        had only just been activated."""
+        found, backs, _d, menu = self._run(0, appears_after=3.0)
+        assert found is menu and backs == []
+
+    def test_from_a_visit_page_it_steps_back_to_the_schedule(self):
+        found, backs, _d, menu = self._run(1)
+        assert found is menu and backs == ["back"]
+
+    def test_from_the_clock_in_map_it_takes_two(self):
+        found, backs, _d, menu = self._run(2)
+        assert found is menu and backs == ["back", "back"]
+
+    def test_the_number_of_backs_is_bounded(self):
+        found, backs, _d, _m = self._run(99)
+        assert found is None
+        assert backs == ["back"] * macros.UMA_MENU_BACKS
+
+    def test_it_never_presses_back_outside_the_app(self):
+        found, backs, driver, _m = self._run(
+            99, focus="com.sec.android.app.launcher/.Launcher")
+        assert found is None and backs == []
+        driver.activate_app.assert_called_once_with("com.hhaexchange.uma")
+
+    def test_the_walk_uses_it(self):
+        src = Path("src/apt_log/macros.py").read_text(encoding="utf-8")
+        body = src[src.index("def _walk_to_agency_picker"):]
+        body = body[:body.index("def _find_uma_menu")]
+        assert "_find_uma_menu(driver)" in body
