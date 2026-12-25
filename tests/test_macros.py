@@ -7351,3 +7351,109 @@ class TestUmaMenuIsFoundFromAnyPage:
         body = src[src.index("def _walk_to_agency_picker"):]
         body = body[:body.index("def _find_uma_menu")]
         assert "_find_uma_menu(driver)" in body
+
+
+class TestUmaOfflineModeIsRecovered:
+    """24 December: HHAeXchange's sign-in service was down for three hours
+    and HHAeXchange+ switched itself to its offline PIN screen. When the
+    service came back the app stayed offline until restarted, and every
+    sign-in in between pressed the empty PIN form and timed out."""
+
+    def _run(self, offline_after_restart: bool, reason=None):
+        import itertools
+
+        from apt_log.secrets import (APP_PASSWORD, APP_USERNAME,
+                                     MemorySecretProvider)
+
+        driver = MagicMock()
+        driver.current_activity = "com.hhaexchange.uma.AuthenticationActivity"
+        driver.current_package = "com.hhaexchange.uma"
+        state = {"restarted": False}
+        adb_calls = []
+        clicks = []
+
+        def adb(cmd, **_kw):
+            adb_calls.append(cmd)
+            if cmd[2:4] == ["am", "force-stop"]:
+                state["restarted"] = True
+            return MagicMock(returncode=0)
+
+        def offline():
+            return not state["restarted"] or offline_after_restart
+
+        def find_elements(_by, selector):
+            if "offline_login_login_button" in selector:
+                return [MagicMock()] if offline() else []
+            if "Iniciar sesi" in selector:
+                btn = MagicMock()
+                btn.click.side_effect = lambda: clicks.append(selector)
+                return [btn]
+            if 'resource-id="email"' in selector:
+                # The online form appears once the app is back online and
+                # its sign-in has been pressed.
+                return [MagicMock()] if (not offline() and clicks) else []
+            return []
+        driver.find_elements.side_effect = find_elements
+
+        provider = MemorySecretProvider(**{APP_USERNAME: "u",
+                                           APP_PASSWORD: "p"})
+        with patch("apt_log.macros.wake_display"), \
+             patch("apt_log.secrets.FileSecretProvider",
+                   return_value=provider), \
+             patch("apt_log.macros.subprocess.run", side_effect=adb), \
+             patch("apt_log.macros._uma_offline_reason",
+                   return_value=reason or "down"), \
+             patch("apt_log.macros.time.sleep"), \
+             patch("apt_log.macros.time.monotonic",
+                   side_effect=itertools.count(step=0.5)):
+            try:
+                macros.MACROS["hhax_uma_login"].run(driver, lambda _k: None)
+                error = None
+            except RuntimeError as exc:
+                error = str(exc)
+        return adb_calls, clicks, error
+
+    def test_the_offline_form_is_restarted_not_pressed(self):
+        adb_calls, clicks, _error = self._run(offline_after_restart=False)
+        assert sum(c[2:4] == ["am", "force-stop"] for c in adb_calls) == 1
+        assert any(c[2] == "monkey" for c in adb_calls)
+        # The press that happened was on the ONLINE screen, after the
+        # restart: never on the offline form's own "Iniciar sesión".
+        assert len(clicks) == 1
+
+    def test_still_offline_says_why_instead_of_waiting_out_the_minute(self):
+        adb_calls, clicks, error = self._run(
+            offline_after_restart=True,
+            reason="HHAeXchange's sign-in service is down (HTTP 503)")
+        assert sum(c[2:4] == ["am", "force-stop"] for c in adb_calls) == 1
+        assert clicks == []
+        assert error and "HTTP 503" in error
+
+
+class TestUmaOfflineReason:
+    def test_a_server_error_is_named(self):
+        assert "down (HTTP 503)" in macros._uma_offline_reason(
+            fetch=lambda url: 503)
+
+    def test_an_http_error_is_read_too(self):
+        from urllib.error import HTTPError
+
+        def fetch(url):
+            raise HTTPError(url, 503, "Service Unavailable", {}, None)
+
+        assert "HTTP 503" in macros._uma_offline_reason(fetch=fetch)
+
+    def test_no_network_points_at_the_phone(self):
+        def fetch(url):
+            raise OSError("unreachable")
+
+        assert "internet" in macros._uma_offline_reason(fetch=fetch)
+
+    def test_a_service_that_answers_is_not_blamed(self):
+        assert "although" in macros._uma_offline_reason(fetch=lambda u: 200)
+
+    def test_it_asks_the_service_the_app_asks(self):
+        seen = []
+        macros._uma_offline_reason(fetch=lambda u: seen.append(u) or 200)
+        assert seen == ["https://secure.hhaexchange.com/"
+                        ".well-known/openid-configuration"]
