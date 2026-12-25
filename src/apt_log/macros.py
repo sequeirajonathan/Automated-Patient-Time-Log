@@ -605,6 +605,55 @@ def _skip_migration_pitch(driver, report) -> None:
         raise RuntimeError("the migration pitch did not close")
 
 
+def _restart_uma() -> None:
+    """Force-stop HHAeXchange+ and start it again, cold, over plain adb.
+
+    Not through the driver: terminate_app against a wedged HHAeXchange+
+    hung inside its HTTP call for an hour, freezing the whole runner.
+    force-stop kills the process outright and the launcher intent brings
+    it back. A cold start lands on whatever sign-in the app needs now — the
+    pending Chrome form, or the online screen — which the walk handles.
+    """
+    subprocess.run(["adb", "shell", "am", "force-stop", "com.hhaexchange.uma"],
+                   capture_output=True, timeout=15, check=True)
+    time.sleep(1.0)
+    subprocess.run(["adb", "shell", "monkey", "-p", "com.hhaexchange.uma",
+                    "-c", "android.intent.category.LAUNCHER", "1"],
+                   capture_output=True, timeout=15, check=True)
+
+
+# What the app asks for when its sign-in button is pressed. On 24 December
+# this answered 503 for three hours and the phone's log said so, but the
+# portal only ever said "neither the sign-in control nor the web form
+# appeared". Asked directly, it tells the person whether waiting is the
+# answer.
+UMA_DISCOVERY_URL = ("https://secure.hhaexchange.com/"
+                     ".well-known/openid-configuration")
+
+
+def _uma_offline_reason(fetch=None) -> str:
+    """Why HHAeXchange+ is still offline, in one sentence. Never raises."""
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    try:
+        if fetch is None:
+            def fetch(url):
+                with urlopen(url, timeout=10) as r:  # noqa: S310 — fixed URL
+                    return r.status
+        status = fetch(UMA_DISCOVERY_URL)
+    except HTTPError as exc:
+        status = exc.code
+    except Exception:  # noqa: BLE001
+        return ("HHAeXchange+ is in offline mode and its sign-in service "
+                "could not be reached; check the phone's internet")
+    if status and int(status) >= 500:
+        return ("HHAeXchange's sign-in service is down (HTTP %d); sign-in "
+                "will work again when they fix it" % int(status))
+    return ("HHAeXchange+ stays in offline mode although its sign-in "
+            "service answers (HTTP %s)" % status)
+
+
 def _hhax_uma_login(driver, report) -> None:
     """HHAeXchange+ — sign in through its web form, only if it asks.
 
@@ -668,6 +717,28 @@ def _hhax_uma_login(driver, report) -> None:
     def on_expiry_dialog():
         return bool(driver.find_elements("xpath", expiry_exit))
 
+    # THE OFFLINE PIN SCREEN, and why it must be recognised before anything
+    # is pressed. Seen live, 24 December: HHAeXchange's sign-in service went
+    # down for three hours (secure.hhaexchange.com answering 503) and the
+    # app switched itself into offline mode, "Fuera de línea", with a PIN
+    # form in place of its sign-in button. When the service came back the
+    # app did NOT notice: it stayed offline until it was restarted, and
+    # every sign-in in between failed. Its form's own "Iniciar sesión"
+    # matched `sign_in` below, so the walk pressed an empty PIN form and
+    # waited out its minute for a web form that was never coming.
+    #
+    # Recognised by the form's own ids. NOT `offline_login_button`: that is
+    # the "Iniciar sesión con PIN sin conexión" link on the ordinary online
+    # screen, which this must not mistake for the offline form.
+    offline_form = ('//*[contains(@resource-id,"offline_login_login_button")'
+                    ' or contains(@resource-id,"offline_login_email")]')
+
+    def on_offline_form():
+        try:
+            return bool(driver.find_elements("xpath", offline_form))
+        except Exception:  # noqa: BLE001
+            return False
+
     # A freshly woken Compose UI exposes an almost-empty accessibility tree
     # for several seconds. "I see nothing" must never read as "signed in" —
     # it read exactly that way once, reporting done over a still-open
@@ -721,6 +792,8 @@ def _hhax_uma_login(driver, report) -> None:
         return found[0] if found else None
 
     restarted_expiry = False
+    restarted_offline = False
+    offline_sightings = 0
     clicked_expiry = False
     clicked_sign_in = False
     sign_in_sightings = 0
@@ -758,24 +831,9 @@ def _hhax_uma_login(driver, report) -> None:
                     # exit (log_out_button) walks into the stale activity
                     # stack, which swallows the sign-in redirect — watched
                     # live twice: Chrome submits, the app resurfaces the
-                    # same dialog, not signed in. But the restart must not
-                    # go through the driver: terminate_app against exactly
-                    # this wedged app hung inside its HTTP call for an
-                    # hour, freezing the whole runner. Plain adb touches
-                    # neither — force-stop kills the process outright, the
-                    # launcher intent brings it back, and a cold start
-                    # lands directly on the pending Chrome sign-in form
-                    # (verified live), which the ordinary walk fills.
-                    subprocess.run(
-                        ["adb", "shell", "am", "force-stop",
-                         "com.hhaexchange.uma"],
-                        capture_output=True, timeout=15, check=True)
-                    time.sleep(1.0)
-                    subprocess.run(
-                        ["adb", "shell", "monkey", "-p",
-                         "com.hhaexchange.uma",
-                         "-c", "android.intent.category.LAUNCHER", "1"],
-                        capture_output=True, timeout=15, check=True)
+                    # same dialog, not signed in. See `_restart_uma` for
+                    # why the restart goes through adb, not the driver.
+                    _restart_uma()
                     restarted_expiry = True
                     time.sleep(1.0)
                     continue
@@ -786,6 +844,29 @@ def _hhax_uma_login(driver, report) -> None:
                 clicked_expiry = True
                 time.sleep(1.0)
                 continue
+        if not clicked_sign_in and on_offline_form():
+            offline_sightings += 1
+            if not restarted_offline:
+                # One restart: a cold start makes the app check its
+                # connection again, and with the service back it opens
+                # straight onto the online sign-in (watched live: the
+                # Chrome form, at once).
+                log.warning("HHAeXchange+ is on its offline PIN screen; "
+                            "restarting it so it checks its connection")
+                _restart_uma()
+                restarted_offline = True
+                offline_sightings = 0
+                sign_in_sightings = 0
+                time.sleep(1.0)
+                continue
+            # Still offline after a fresh start, and seen three times so a
+            # frame from the restart does not count. Say why, in words a
+            # person can act on, instead of the generic minute-long wait.
+            if offline_sightings >= 3:
+                raise RuntimeError(_uma_offline_reason())
+            time.sleep(1.0)
+            continue
+        offline_sightings = 0
         if not clicked_sign_in:
             controls = driver.find_elements("xpath", sign_in)
             # Two consecutive sightings before believing it: the session
